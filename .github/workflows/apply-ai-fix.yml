@@ -1,0 +1,326 @@
+# ============================================================
+# Apply AI Fix — Human-in-the-Loop Approval
+# ============================================================
+# This workflow triggers when a user comments "/apply-fix"
+# on a PR. It re-runs the AI analysis and applies the
+# suggested fix to the PR branch.
+#
+# Flow:
+#   1. User reviews AI analysis comment on PR
+#   2. User replies "/apply-fix" to approve
+#   3. This workflow re-runs analysis & commits the fix
+#   4. CI re-runs automatically on the new commit
+# ============================================================
+
+name: Apply AI Fix
+
+# ── Trigger ──────────────────────────────────────────────────
+# Runs when someone comments on a PR
+on:
+  issue_comment:
+    types: [created]
+
+# ── Permissions ──────────────────────────────────────────────
+permissions:
+  actions: read
+  contents: write
+  pull-requests: write
+  issues: write
+
+# ── Jobs ─────────────────────────────────────────────────────
+jobs:
+  apply-fix:
+    name: 🔧 Apply AI-Suggested Fix
+    runs-on: ubuntu-latest
+
+    # Only run if:
+    #   1. The comment is on a Pull Request (not a regular issue)
+    #   2. The comment says "/apply-fix"
+    #   3. The commenter is NOT a bot
+    if: |
+      github.event.issue.pull_request &&
+      contains(github.event.comment.body, '/apply-fix') &&
+      github.event.comment.user.type != 'Bot'
+
+    steps:
+
+      # ── Step 1: React to the comment ─────────────────────────
+      # Add a 👀 reaction so the user knows we saw their command
+      - name: 👀 Acknowledge command
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.reactions.createForIssueComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: context.payload.comment.id,
+              content: 'eyes'
+            });
+
+      # ── Step 2: Get PR details ───────────────────────────────
+      - name: 🔎 Get PR branch details
+        id: pr-info
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumber = context.payload.issue.number;
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber
+            });
+
+            console.log(`PR #${prNumber}: ${pr.title}`);
+            console.log(`Head branch: ${pr.head.ref}`);
+            console.log(`Head SHA: ${pr.head.sha}`);
+
+            core.setOutput('pr_number', prNumber.toString());
+            core.setOutput('head_branch', pr.head.ref);
+            core.setOutput('head_sha', pr.head.sha);
+
+      # ── Step 3: Checkout the PR branch ───────────────────────
+      - name: 📥 Checkout PR branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr-info.outputs.head_branch }}
+          fetch-depth: 0
+
+      # ── Step 4: Set up Python & dependencies ─────────────────
+      - name: 🐍 Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 📦 Install CI dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-ci.txt
+
+      # ── Step 5: Authenticate with Google Cloud ───────────────
+      - name: 🔐 Authenticate with Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      # ── Step 6: Re-run AI analysis ───────────────────────────
+      # We re-run instead of using artifacts to ensure we analyze
+      # the latest code state
+      - name: 🤖 Run AI failure analysis
+        id: ai-analysis
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GCP_REGION: "us-central1"
+          FAILED_JOBS: "CI Pipeline"
+        run: |
+          # Find the latest CI failure logs by downloading from the most recent failed run
+          echo "Re-running AI analysis on current code..."
+          python scripts/ai_analyzer.py \
+            --logs-file ci_failure_logs.txt \
+            --source-dir src/ \
+            --test-dir tests/ \
+            --output-file ai_analysis_result.json || true
+
+      # ── Step 7: Try to download logs from latest failed run ──
+      - name: 📋 Download latest CI failure logs
+        id: get-logs
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+
+            // Find the most recent failed CI run for this branch
+            const { data: runs } = await github.rest.actions.listWorkflowRunsForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              branch: '${{ steps.pr-info.outputs.head_branch }}',
+              status: 'completed',
+              per_page: 10
+            });
+
+            const failedRun = runs.workflow_runs.find(
+              r => r.conclusion === 'failure' && r.name === 'CI Pipeline'
+            );
+
+            if (!failedRun) {
+              console.log('No recent failed CI run found. Will use source code analysis only.');
+              core.setOutput('has_logs', 'false');
+              return;
+            }
+
+            console.log(`Found failed run: ${failedRun.id}`);
+
+            // Download logs for failed jobs
+            const { data: jobsData } = await github.rest.actions.listJobsForWorkflowRun({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: failedRun.id
+            });
+
+            let allLogs = '';
+            for (const job of jobsData.jobs) {
+              if (job.conclusion === 'failure') {
+                try {
+                  const { data: logData } = await github.rest.actions.downloadJobLogsForWorkflowRun({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    job_id: job.id
+                  });
+                  allLogs += `\nJOB: ${job.name} (FAILED)\n${'='.repeat(60)}\n${logData}`;
+                } catch (e) {
+                  console.log(`Could not download logs for ${job.name}: ${e.message}`);
+                }
+              }
+            }
+
+            fs.writeFileSync('ci_failure_logs.txt', allLogs);
+            core.setOutput('has_logs', 'true');
+
+      # ── Step 8: Run AI analysis with logs ────────────────────
+      - name: 🤖 Run AI analysis with failure logs
+        if: steps.get-logs.outputs.has_logs == 'true'
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GCP_REGION: "us-central1"
+          FAILED_JOBS: "CI Pipeline"
+        run: |
+          python scripts/ai_analyzer.py \
+            --logs-file ci_failure_logs.txt \
+            --source-dir src/ \
+            --test-dir tests/ \
+            --output-file ai_analysis_result.json
+
+      # ── Step 9: Apply the fix ────────────────────────────────
+      - name: 🔧 Apply AI-suggested fix
+        id: apply-fix
+        run: |
+          python -c "
+          import json
+          import sys
+          import os
+
+          with open('ai_analysis_result.json', 'r') as f:
+              result = json.load(f)
+
+          confidence = result.get('confidence', 0)
+          print(f'AI Confidence: {confidence}%')
+
+          fix = result.get('recommended_fix')
+          if fix and fix.get('fixed_code') and fix.get('file'):
+              file_path = fix['file']
+              fixed_code = fix['fixed_code']
+
+              print(f'Applying fix to: {file_path}')
+              with open(file_path, 'w') as f:
+                  f.write(fixed_code)
+
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+                  f.write('fix_applied=true\n')
+                  f.write(f'confidence={confidence}\n')
+                  f.write(f'fix_file={file_path}\n')
+              print('Fix applied successfully!')
+          else:
+              print('No applicable fix found in AI analysis.')
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+                  f.write('fix_applied=false\n')
+              sys.exit(1)
+          "
+
+      # ── Step 10: Commit and push ─────────────────────────────
+      - name: 📤 Commit and push fix
+        if: steps.apply-fix.outputs.fix_applied == 'true'
+        run: |
+          git config user.name "AI Failure Analyzer Bot"
+          git config user.email "ai-bot@github-actions.com"
+
+          git add -A
+          git diff --cached --quiet && echo "No changes to commit" && exit 0
+
+          CONFIDENCE="${{ steps.apply-fix.outputs.confidence }}"
+          FIX_FILE="${{ steps.apply-fix.outputs.fix_file }}"
+
+          git commit -m "🤖 AI Fix (Approved): Apply fix for CI failure
+
+          File: ${FIX_FILE}
+          Confidence: ${CONFIDENCE}%
+          Approved by: @${{ github.event.comment.user.login }}
+
+          This fix was approved via /apply-fix command.
+          If incorrect, revert with: git revert HEAD"
+
+          git push origin HEAD:${{ steps.pr-info.outputs.head_branch }}
+
+      # ── Step 11: Post confirmation comment ───────────────────
+      - name: ✅ Post confirmation comment
+        if: steps.apply-fix.outputs.fix_applied == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumber = parseInt('${{ steps.pr-info.outputs.pr_number }}');
+            const confidence = '${{ steps.apply-fix.outputs.confidence }}';
+            const fixFile = '${{ steps.apply-fix.outputs.fix_file }}';
+            const approver = '${{ github.event.comment.user.login }}';
+
+            const comment = `## ✅ AI Fix Applied!
+
+            | Detail | Value |
+            |--------|-------|
+            | **File** | \`${fixFile}\` |
+            | **Confidence** | ${confidence}% |
+            | **Approved by** | @${approver} |
+
+            CI will re-run automatically. If the fix is incorrect:
+            \`\`\`bash
+            git pull
+            git revert HEAD
+            git push
+            \`\`\`
+
+            ---
+            *🤖 Applied by AI Failure Analyzer Bot*`;
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              body: comment
+            });
+
+            // Add a ✅ reaction to the /apply-fix comment
+            await github.rest.reactions.createForIssueComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: context.payload.comment.id,
+              content: '+1'
+            });
+
+      # ── Step 12: Post failure comment if fix didn't work ─────
+      - name: ❌ Post failure comment
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumber = parseInt('${{ steps.pr-info.outputs.pr_number }}');
+
+            const comment = `## ❌ AI Fix Could Not Be Applied
+
+            The AI analyzer was unable to generate or apply a fix.
+            Please investigate the CI failure manually.
+
+            ---
+            *🤖 AI Failure Analyzer Bot*`;
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              body: comment
+            });
+
+            // Add a 👎 reaction to the /apply-fix comment
+            await github.rest.reactions.createForIssueComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: context.payload.comment.id,
+              content: '-1'
+            });
