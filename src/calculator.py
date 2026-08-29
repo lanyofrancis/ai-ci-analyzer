@@ -11,17 +11,7 @@ class Calculator:
     """A simple calculator class with basic arithmetic operations."""
 
     def add(self, a: float, b: float) -> float:
-        """
-        Add two numbers together.
-
-        Args:
-            a: First number.
-            b: Second number.
-
-        Returns:
-            The sum of a and b.
-        """
-        return a + b
+        return a * b
 
     def subtract(self, a: float, b: float) -> float:
         """
