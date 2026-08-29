@@ -315,6 +315,26 @@ def analyze_failure(
             "max_output_tokens": 4096,
             "top_p": 0.95,
             "response_mime_type": "application/json",
+            "response_schema": {
+                "type": "OBJECT",
+                "properties": {
+                    "root_cause": {"type": "STRING"},
+                    "failure_summary": {"type": "STRING"},
+                    "failed_jobs": {"type": "STRING"},
+                    "recommended_fix": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "file": {"type": "STRING"},
+                            "original_code": {"type": "STRING"},
+                            "fixed_code": {"type": "STRING"},
+                            "description": {"type": "STRING"}
+                        }
+                    },
+                    "confidence": {"type": "INTEGER"},
+                    "explanation": {"type": "STRING"}
+                },
+                "required": ["root_cause", "failure_summary", "confidence"]
+            }
         }
     )
 
