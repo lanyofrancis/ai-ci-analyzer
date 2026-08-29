@@ -1,0 +1,3 @@
+# CI-only dependencies (for AI failure analysis)
+google-cloud-aiplatform>=1.38.0
+requests>=2.31.0

@@ -1,0 +1,82 @@
+# ============================================================
+# CI Pipeline — Lint & Test
+# ============================================================
+# This workflow runs on every Pull Request targeting the 'main' branch.
+# It performs two jobs:
+#   1. Lint — checks code style with flake8
+#   2. Test — runs unit tests with pytest
+#
+# If either job fails, the AI Failure Analyzer workflow will
+# automatically trigger to analyze the failure.
+# ============================================================
+
+name: CI Pipeline
+
+# ── When does this run? ──────────────────────────────────────
+# Triggers on pull requests targeting the 'main' branch
+on:
+  pull_request:
+    branches: [main]
+
+# ── Jobs ─────────────────────────────────────────────────────
+jobs:
+
+  # ── Job 1: Lint ────────────────────────────────────────────
+  lint:
+    name: 🔍 Lint Code
+    runs-on: ubuntu-latest
+
+    steps:
+      # Step 1: Download the code from the PR branch
+      - name: 📥 Checkout code
+        uses: actions/checkout@v4
+
+      # Step 2: Install Python
+      - name: 🐍 Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # Step 3: Install project dependencies
+      - name: 📦 Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # Step 4: Run the linter
+      - name: 🔍 Run flake8 linter
+        run: |
+          echo "🔍 Running flake8 linter..."
+          flake8 src/ tests/ --count --show-source --statistics
+          echo "✅ Linting passed!"
+
+  # ── Job 2: Test ────────────────────────────────────────────
+  test:
+    name: 🧪 Run Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      # Step 1: Download the code from the PR branch
+      - name: 📥 Checkout code
+        uses: actions/checkout@v4
+
+      # Step 2: Install Python
+      - name: 🐍 Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # Step 3: Install project dependencies
+      - name: 📦 Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # Step 4: Run the tests with verbose output
+      # --tb=long gives detailed tracebacks (helps the AI analyze failures)
+      # -v gives verbose test names
+      - name: 🧪 Run pytest
+        run: |
+          echo "🧪 Running tests..."
+          pytest tests/ -v --tb=long
+          echo "✅ All tests passed!"

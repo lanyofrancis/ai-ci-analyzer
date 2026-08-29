@@ -1,0 +1,314 @@
+# ============================================================
+# AI Failure Analyzer — Automatic CI Failure Analysis & Fix
+# ============================================================
+# This workflow is triggered AFTER the "CI Pipeline" workflow
+# completes. If CI failed, it:
+#   1. Downloads the CI failure logs
+#   2. Sends them to Gemini (Vertex AI) for analysis
+#   3. Posts a detailed PR comment with root cause & fix
+#   4. If confidence >= 80%, commits the fix to the PR branch
+#
+# Required GitHub Secrets:
+#   - GCP_SA_KEY:     Google Cloud Service Account key (JSON)
+#   - GCP_PROJECT_ID: Google Cloud Project ID
+# ============================================================
+
+name: AI Failure Analyzer
+
+# ── Trigger ──────────────────────────────────────────────────
+# Runs when the "CI Pipeline" workflow completes (pass or fail)
+on:
+  workflow_run:
+    workflows: ["CI Pipeline"]
+    types: [completed]
+
+# ── Permissions ──────────────────────────────────────────────
+# These permissions allow the workflow to:
+#   - Read CI logs (actions: read)
+#   - Post PR comments (pull-requests: write, issues: write)
+#   - Push fix commits (contents: write)
+permissions:
+  actions: read
+  contents: write
+  pull-requests: write
+  issues: write
+
+# ── Jobs ─────────────────────────────────────────────────────
+jobs:
+  analyze-failure:
+    name: 🤖 AI Failure Analysis
+    runs-on: ubuntu-latest
+
+    # Only run if CI FAILED (skip if it passed)
+    if: ${{ github.event.workflow_run.conclusion == 'failure' }}
+
+    steps:
+
+      # ── Step 1: Checkout the PR branch code ────────────────
+      - name: 📥 Checkout PR branch code
+        uses: actions/checkout@v4
+        with:
+          # Checkout the branch that triggered the CI failure
+          ref: ${{ github.event.workflow_run.head_branch }}
+          # Full history so we can push commits back
+          fetch-depth: 0
+
+      # ── Step 2: Get PR number from the workflow run ────────
+      # The workflow_run event doesn't directly give us the PR
+      # number, so we need to look it up via the GitHub API.
+      - name: 🔎 Find associated Pull Request
+        id: find-pr
+        uses: actions/github-script@v7
+        with:
+          script: |
+            // Search for PRs with this head branch
+            const headBranch = context.payload.workflow_run.head_branch;
+            const headSha = context.payload.workflow_run.head_sha;
+
+            console.log(`Looking for PR with head branch: ${headBranch}`);
+            console.log(`Head SHA: ${headSha}`);
+
+            // List pull requests for this branch
+            const { data: pullRequests } = await github.rest.pulls.list({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              head: `${context.repo.owner}:${headBranch}`,
+              state: 'open'
+            });
+
+            if (pullRequests.length === 0) {
+              console.log('No open PR found for this branch. Skipping analysis.');
+              core.setOutput('pr_number', '');
+              return;
+            }
+
+            const prNumber = pullRequests[0].number;
+            console.log(`Found PR #${prNumber}`);
+            core.setOutput('pr_number', prNumber.toString());
+
+      # ── Step 3: Download CI failure logs ───────────────────
+      - name: 📋 Download CI failure logs
+        if: steps.find-pr.outputs.pr_number != ''
+        id: download-logs
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const runId = context.payload.workflow_run.id;
+
+            console.log(`Downloading logs for workflow run: ${runId}`);
+
+            // Get all jobs for the failed workflow run
+            const { data: jobsData } = await github.rest.actions.listJobsForWorkflowRun({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: runId
+            });
+
+            let allLogs = '';
+
+            // Download logs for each failed job
+            for (const job of jobsData.jobs) {
+              console.log(`Job: ${job.name} — Status: ${job.conclusion}`);
+
+              if (job.conclusion === 'failure') {
+                try {
+                  const { data: logData } = await github.rest.actions.downloadJobLogsForWorkflowRun({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    job_id: job.id
+                  });
+
+                  allLogs += `\n${'='.repeat(60)}\n`;
+                  allLogs += `JOB: ${job.name} (FAILED)\n`;
+                  allLogs += `${'='.repeat(60)}\n`;
+                  allLogs += logData;
+                } catch (e) {
+                  console.log(`Could not download logs for job ${job.name}: ${e.message}`);
+                  allLogs += `\n[ERROR] Could not download logs for job: ${job.name}\n`;
+                }
+              }
+            }
+
+            // Save logs to a file for the AI analyzer
+            fs.writeFileSync('ci_failure_logs.txt', allLogs);
+
+            // Also save a summary of failed jobs
+            const failedJobs = jobsData.jobs
+              .filter(j => j.conclusion === 'failure')
+              .map(j => j.name);
+            core.setOutput('failed_jobs', failedJobs.join(', '));
+
+            console.log(`Downloaded logs. Failed jobs: ${failedJobs.join(', ')}`);
+
+      # ── Step 4: Set up Python & Vertex AI SDK ──────────────
+      - name: 🐍 Set up Python
+        if: steps.find-pr.outputs.pr_number != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 📦 Install CI dependencies
+        if: steps.find-pr.outputs.pr_number != ''
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-ci.txt
+
+      # ── Step 5: Authenticate with Google Cloud ─────────────
+      - name: 🔐 Authenticate with Google Cloud
+        if: steps.find-pr.outputs.pr_number != ''
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      # ── Step 6: Run AI Analyzer ────────────────────────────
+      - name: 🤖 Run AI failure analysis
+        if: steps.find-pr.outputs.pr_number != ''
+        id: ai-analysis
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GCP_REGION: "us-central1"
+          FAILED_JOBS: ${{ steps.download-logs.outputs.failed_jobs }}
+        run: |
+          python scripts/ai_analyzer.py \
+            --logs-file ci_failure_logs.txt \
+            --source-dir src/ \
+            --test-dir tests/ \
+            --output-file ai_analysis_result.json
+
+      # ── Step 7: Apply AI fix if confidence is high ─────────
+      - name: 🔧 Apply AI fix (if confidence >= 80%)
+        if: steps.find-pr.outputs.pr_number != ''
+        id: apply-fix
+        run: |
+          python -c "
+          import json
+          import sys
+
+          with open('ai_analysis_result.json', 'r') as f:
+              result = json.load(f)
+
+          confidence = result.get('confidence', 0)
+          print(f'AI Confidence: {confidence}%')
+
+          if confidence >= 80 and result.get('recommended_fix', {}).get('fixed_code'):
+              fix = result['recommended_fix']
+              file_path = fix['file']
+              fixed_code = fix['fixed_code']
+
+              print(f'Applying fix to: {file_path}')
+              with open(file_path, 'w') as f:
+                  f.write(fixed_code)
+
+              print('FIX_APPLIED=true')
+              # Write output for GitHub Actions
+              with open('$GITHUB_OUTPUT', 'a') as f:
+                  f.write('fix_applied=true\n')
+          else:
+              print(f'Confidence ({confidence}%) below threshold or no fix available. Skipping auto-fix.')
+              with open('$GITHUB_OUTPUT', 'a') as f:
+                  f.write('fix_applied=false\n')
+          "
+
+      # ── Step 8: Commit and push AI fix ─────────────────────
+      - name: 📤 Commit AI fix to PR branch
+        if: steps.find-pr.outputs.pr_number != '' && steps.apply-fix.outputs.fix_applied == 'true'
+        run: |
+          git config user.name "AI Failure Analyzer Bot"
+          git config user.email "ai-bot@github-actions.com"
+
+          git add -A
+          git diff --cached --quiet && echo "No changes to commit" && exit 0
+
+          git commit -m "🤖 AI Auto-Fix: Apply suggested fix for CI failure
+
+          This fix was automatically generated by the AI Failure Analyzer.
+          Confidence: $(python -c 'import json; print(json.load(open("ai_analysis_result.json"))["confidence"])')%
+
+          Please review this commit carefully before merging.
+          If the fix is incorrect, you can revert it with:
+            git revert HEAD"
+
+          git push origin HEAD:${{ github.event.workflow_run.head_branch }}
+
+      # ── Step 9: Post PR comment with analysis ──────────────
+      - name: 💬 Post AI analysis comment on PR
+        if: steps.find-pr.outputs.pr_number != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const prNumber = parseInt('${{ steps.find-pr.outputs.pr_number }}');
+            const fixApplied = '${{ steps.apply-fix.outputs.fix_applied }}' === 'true';
+
+            // Read the AI analysis result
+            const result = JSON.parse(fs.readFileSync('ai_analysis_result.json', 'utf8'));
+
+            // Build the confidence bar
+            const confidence = result.confidence || 0;
+            const filled = Math.round(confidence / 10);
+            const empty = 10 - filled;
+            const confidenceBar = '█'.repeat(filled) + '░'.repeat(empty);
+
+            // Build the recommended fix section
+            let fixSection = '';
+            if (result.recommended_fix && result.recommended_fix.file) {
+              const fix = result.recommended_fix;
+              fixSection = `### 🔧 Recommended Fix
+            **File:** \`${fix.file}\`
+
+            \`\`\`diff
+            - ${(fix.original_code || '').split('\n').join('\n- ')}
+            + ${(fix.fixed_code || '').split('\n').join('\n+ ')}
+            \`\`\`
+
+            **Explanation:** ${result.explanation || 'N/A'}
+            `;
+            }
+
+            // Build the auto-fix status section
+            let autoFixSection = '';
+            if (fixApplied) {
+              autoFixSection = `### ✅ Auto-Fix Applied
+            > A commit with the AI-suggested fix has been pushed to this branch.
+            > **Please review the latest commit carefully before merging.**
+            > CI will re-run automatically. If the fix is wrong, revert with: \`git revert HEAD\`
+            `;
+            } else if (confidence < 80) {
+              autoFixSection = `### ⚠️ Manual Fix Required
+            > Confidence (${confidence}%) is below the 80% auto-fix threshold.
+            > Please review the suggested fix above and apply it manually.
+            `;
+            }
+
+            // Compose the full comment
+            const comment = `## 🤖 AI CI Failure Analysis
+
+            **Failed Jobs:** ${result.failed_jobs || 'Unknown'}
+
+            ---
+
+            ### 📋 Failure Summary
+            ${result.failure_summary || 'Unable to determine failure summary.'}
+
+            ### 🔍 Root Cause
+            ${result.root_cause || 'Unable to determine root cause.'}
+
+            ${fixSection}
+
+            ### 📊 Confidence: ${confidence}% ${confidenceBar}
+
+            ${autoFixSection}
+
+            ---
+            *🤖 Generated by AI Failure Analyzer using Gemini (Vertex AI) | [View CI Logs](${context.payload.workflow_run.html_url})*`;
+
+            // Post the comment on the PR
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              body: comment
+            });
+
+            console.log(`Posted AI analysis comment on PR #${prNumber}`);
