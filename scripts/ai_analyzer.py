@@ -185,32 +185,52 @@ If you cannot determine a fix, set "recommended_fix" to null and confidence belo
 def parse_ai_response(response_text: str) -> dict:
     """
     Parse the AI response, handling potential JSON formatting issues.
+    Uses multiple strategies to extract valid JSON from the response.
     """
-    # Clean up the response — remove markdown code blocks if present
+    import re
+
     cleaned = response_text.strip()
 
-    # Remove ```json ... ``` wrappers if the AI adds them
-    if cleaned.startswith("```"):
-        lines = cleaned.split("\n")
-        # Remove first and last lines (the ``` markers)
-        lines = [l for l in lines if not l.strip().startswith("```")]
-        cleaned = "\n".join(lines)
+    # Strategy 1: Try to extract JSON from ```json ... ``` code blocks
+    # Use regex to find content between code block markers
+    code_block_match = re.search(
+        r'```(?:json)?\s*\n(.*?)\n\s*```',
+        cleaned,
+        re.DOTALL
+    )
+    if code_block_match:
+        try:
+            return json.loads(code_block_match.group(1).strip())
+        except json.JSONDecodeError:
+            pass  # Fall through to next strategy
 
+    # Strategy 2: Try parsing the raw text as JSON directly
     try:
         return json.loads(cleaned)
-    except json.JSONDecodeError as e:
-        print(f"Warning: Failed to parse AI response as JSON: {e}")
-        print(f"Raw response:\n{response_text[:500]}")
+    except json.JSONDecodeError:
+        pass
 
-        # Return a fallback response
-        return {
-            "root_cause": "AI response could not be parsed",
-            "failure_summary": f"The AI returned a non-JSON response. Raw: {response_text[:200]}",
-            "failed_jobs": os.environ.get("FAILED_JOBS", "Unknown"),
-            "recommended_fix": None,
-            "confidence": 0,
-            "explanation": "The AI response could not be parsed as JSON. Manual investigation required."
-        }
+    # Strategy 3: Find the first '{' and last '}' and try parsing that
+    first_brace = cleaned.find('{')
+    last_brace = cleaned.rfind('}')
+    if first_brace != -1 and last_brace != -1 and last_brace > first_brace:
+        try:
+            return json.loads(cleaned[first_brace:last_brace + 1])
+        except json.JSONDecodeError:
+            pass
+
+    # All strategies failed — return fallback
+    print(f"Warning: Failed to parse AI response as JSON")
+    print(f"Raw response:\n{response_text[:500]}")
+
+    return {
+        "root_cause": "AI response could not be parsed",
+        "failure_summary": f"The AI returned a non-JSON response. Raw: {response_text[:200]}",
+        "failed_jobs": os.environ.get("FAILED_JOBS", "Unknown"),
+        "recommended_fix": None,
+        "confidence": 0,
+        "explanation": "The AI response could not be parsed as JSON. Manual investigation required."
+    }
 
 
 # ─────────────────────────────────────────────────────────────
