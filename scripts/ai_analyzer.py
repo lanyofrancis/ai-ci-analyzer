@@ -191,6 +191,8 @@ def parse_ai_response(response_text: str) -> dict:
 
     cleaned = response_text.strip()
 
+    last_error = None
+
     # Strategy 1: Try to extract JSON from ```json ... ``` code blocks
     # Use regex to find content between code block markers
     code_block_match = re.search(
@@ -201,14 +203,14 @@ def parse_ai_response(response_text: str) -> dict:
     if code_block_match:
         try:
             return json.loads(code_block_match.group(1).strip())
-        except json.JSONDecodeError:
-            pass  # Fall through to next strategy
+        except json.JSONDecodeError as e:
+            last_error = e
 
     # Strategy 2: Try parsing the raw text as JSON directly
     try:
         return json.loads(cleaned)
-    except json.JSONDecodeError:
-        pass
+    except json.JSONDecodeError as e:
+        last_error = e
 
     # Strategy 3: Find the first '{' and last '}' and try parsing that
     first_brace = cleaned.find('{')
@@ -216,21 +218,24 @@ def parse_ai_response(response_text: str) -> dict:
     if first_brace != -1 and last_brace != -1 and last_brace > first_brace:
         try:
             return json.loads(cleaned[first_brace:last_brace + 1])
-        except json.JSONDecodeError:
-            pass
+        except json.JSONDecodeError as e:
+            last_error = e
 
     # All strategies failed — return fallback
     print(f"Warning: Failed to parse AI response as JSON")
+    if last_error:
+        print(f"JSONDecodeError: {last_error.msg} at line {last_error.lineno} col {last_error.colno}")
     print(f"Raw response:\n{response_text[:500]}")
 
     return {
-        "root_cause": "AI response could not be parsed",
+        "root_cause": f"AI response could not be parsed: {str(last_error) if last_error else 'Unknown Error'}",
         "failure_summary": f"The AI returned a non-JSON response. Raw: {response_text[:200]}",
         "failed_jobs": os.environ.get("FAILED_JOBS", "Unknown"),
         "recommended_fix": None,
         "confidence": 0,
         "explanation": "The AI response could not be parsed as JSON. Manual investigation required."
     }
+
 
 
 # ─────────────────────────────────────────────────────────────
@@ -309,6 +314,7 @@ def analyze_failure(
             "temperature": 0.1,      # Low temperature for precise analysis
             "max_output_tokens": 4096,
             "top_p": 0.95,
+            "response_mime_type": "application/json",
         }
     )
 
