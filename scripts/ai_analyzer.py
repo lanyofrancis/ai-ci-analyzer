@@ -51,7 +51,7 @@ except ImportError:
 MAX_LOG_LINES = 300
 
 # Gemini model to use
-GEMINI_MODEL = "gemini-3.7-flash"
+GEMINI_MODEL = "gemini-3.7"
 
 # Confidence threshold for auto-fixing
 CONFIDENCE_THRESHOLD = 80
