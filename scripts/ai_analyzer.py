@@ -51,7 +51,7 @@ except ImportError:
 MAX_LOG_LINES = 300
 
 # Gemini model to use
-GEMINI_MODEL = "gemini-2.0-flash-001"
+GEMINI_MODEL = "gemini-2.5-flash"
 
 # Confidence threshold for auto-fixing
 CONFIDENCE_THRESHOLD = 80
@@ -185,32 +185,57 @@ If you cannot determine a fix, set "recommended_fix" to null and confidence belo
 def parse_ai_response(response_text: str) -> dict:
     """
     Parse the AI response, handling potential JSON formatting issues.
+    Uses multiple strategies to extract valid JSON from the response.
     """
-    # Clean up the response — remove markdown code blocks if present
+    import re
+
     cleaned = response_text.strip()
 
-    # Remove ```json ... ``` wrappers if the AI adds them
-    if cleaned.startswith("```"):
-        lines = cleaned.split("\n")
-        # Remove first and last lines (the ``` markers)
-        lines = [l for l in lines if not l.strip().startswith("```")]
-        cleaned = "\n".join(lines)
+    last_error = None
 
+    # Strategy 1: Try to extract JSON from ```json ... ``` code blocks
+    # Use regex to find content between code block markers
+    code_block_match = re.search(
+        r'```(?:json)?\s*\n(.*?)\n\s*```',
+        cleaned,
+        re.DOTALL
+    )
+    if code_block_match:
+        try:
+            return json.loads(code_block_match.group(1).strip())
+        except json.JSONDecodeError as e:
+            last_error = e
+
+    # Strategy 2: Try parsing the raw text as JSON directly
     try:
         return json.loads(cleaned)
     except json.JSONDecodeError as e:
-        print(f"Warning: Failed to parse AI response as JSON: {e}")
-        print(f"Raw response:\n{response_text[:500]}")
+        last_error = e
 
-        # Return a fallback response
-        return {
-            "root_cause": "AI response could not be parsed",
-            "failure_summary": f"The AI returned a non-JSON response. Raw: {response_text[:200]}",
-            "failed_jobs": os.environ.get("FAILED_JOBS", "Unknown"),
-            "recommended_fix": None,
-            "confidence": 0,
-            "explanation": "The AI response could not be parsed as JSON. Manual investigation required."
-        }
+    # Strategy 3: Find the first '{' and last '}' and try parsing that
+    first_brace = cleaned.find('{')
+    last_brace = cleaned.rfind('}')
+    if first_brace != -1 and last_brace != -1 and last_brace > first_brace:
+        try:
+            return json.loads(cleaned[first_brace:last_brace + 1])
+        except json.JSONDecodeError as e:
+            last_error = e
+
+    # All strategies failed — return fallback
+    print(f"Warning: Failed to parse AI response as JSON")
+    if last_error:
+        print(f"JSONDecodeError: {last_error.msg} at line {last_error.lineno} col {last_error.colno}")
+    print(f"Raw response:\n{response_text[:500]}")
+
+    return {
+        "root_cause": f"AI response could not be parsed: {str(last_error) if last_error else 'Unknown Error'}",
+        "failure_summary": f"The AI returned a non-JSON response. Raw: {response_text[:200]}",
+        "failed_jobs": os.environ.get("FAILED_JOBS", "Unknown"),
+        "recommended_fix": None,
+        "confidence": 0,
+        "explanation": "The AI response could not be parsed as JSON. Manual investigation required."
+    }
+
 
 
 # ─────────────────────────────────────────────────────────────
@@ -289,6 +314,27 @@ def analyze_failure(
             "temperature": 0.1,      # Low temperature for precise analysis
             "max_output_tokens": 4096,
             "top_p": 0.95,
+            "response_mime_type": "application/json",
+            "response_schema": {
+                "type": "OBJECT",
+                "properties": {
+                    "root_cause": {"type": "STRING"},
+                    "failure_summary": {"type": "STRING"},
+                    "failed_jobs": {"type": "STRING"},
+                    "recommended_fix": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "file": {"type": "STRING"},
+                            "original_code": {"type": "STRING"},
+                            "fixed_code": {"type": "STRING"},
+                            "description": {"type": "STRING"}
+                        }
+                    },
+                    "confidence": {"type": "INTEGER"},
+                    "explanation": {"type": "STRING"}
+                },
+                "required": ["root_cause", "failure_summary", "confidence"]
+            }
         }
     )
 
